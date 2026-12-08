@@ -3,20 +3,22 @@ package com.reza.gpsbooster;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.location.GnssStatus;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
-import android.location.OnNmeaMessageListener;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 
 import androidx.core.app.NotificationCompat;
 
@@ -24,17 +26,19 @@ public class GpsEngineService extends Service implements LocationListener {
 
     private static final String CHANNEL_ID = "RezaGpsChannel";
     private static final int NOTIF_ID = 99;
-    private static final long WAKELOCK_TIMEOUT_MS = 6L * 60 * 60 * 1000; // 6 jam
+    private static final long WAKELOCK_TIMEOUT_MS = 10L * 60 * 60 * 1000; // 10 jam
 
     private LocationManager locationManager;
     private PowerManager.WakeLock wakeLock;
-    private OnNmeaMessageListener nmeaListener;
+    private GnssStatus.Callback gnssCallback;
     private boolean started = false;
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (!started) {
             started = true;
+            GpsState.reset();
+            GpsState.running = true;
             startAsForeground();
             acquireWakeLock();
             initGpsEngine();
@@ -44,11 +48,21 @@ public class GpsEngineService extends Service implements LocationListener {
 
     private void startAsForeground() {
         createNotificationChannel();
+
+        Intent open = new Intent(this, MainActivity.class);
+        open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            piFlags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        PendingIntent pi = PendingIntent.getActivity(this, 0, open, piFlags);
+
         Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
-                .setContentTitle("Reza Service Running")
-                .setContentText("Menjaga GPS tetap aktif...")
+                .setContentTitle("Reza Engine aktif")
+                .setContentText("Menjaga GPS tetap aktif. Ketuk untuk melihat dasbor.")
                 .setSmallIcon(android.R.drawable.ic_menu_compass)
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setContentIntent(pi)
                 .setOngoing(true)
                 .build();
 
@@ -72,8 +86,10 @@ public class GpsEngineService extends Service implements LocationListener {
         locationManager = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
         if (locationManager == null) return;
 
+        GpsState.gpsEnabled = locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER);
+
         try {
-            if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+            if (GpsState.gpsEnabled) {
                 locationManager.requestLocationUpdates(
                         LocationManager.GPS_PROVIDER, 1000, 0, this, Looper.getMainLooper());
             }
@@ -82,31 +98,109 @@ public class GpsEngineService extends Service implements LocationListener {
                         LocationManager.NETWORK_PROVIDER, 1000, 0, this, Looper.getMainLooper());
             }
 
-            nmeaListener = new OnNmeaMessageListener() {
+            gnssCallback = new GnssStatus.Callback() {
                 @Override
-                public void onNmeaMessage(String message, long timestamp) {
-                    // Sengaja kosong: menjaga chip GPS tetap aktif.
+                public void onSatelliteStatusChanged(GnssStatus status) {
+                    int total = status.getSatelliteCount();
+                    int used = 0;
+                    int cnCount = 0;
+                    float cnSum = 0f;
+                    int[] usedC = new int[8];
+                    int[] visC = new int[8];
+
+                    for (int i = 0; i < total; i++) {
+                        int type = status.getConstellationType(i);
+                        if (type < 0 || type > 7) type = 0;
+                        visC[type]++;
+                        if (status.usedInFix(i)) {
+                            used++;
+                            usedC[type]++;
+                            float cn = status.getCn0DbHz(i);
+                            if (cn > 0f) {
+                                cnSum += cn;
+                                cnCount++;
+                            }
+                        }
+                    }
+                    GpsState.satVisible = total;
+                    GpsState.satUsed = used;
+                    GpsState.avgCn0 = cnCount > 0 ? cnSum / cnCount : 0f;
+                    GpsState.usedByConst = usedC;
+                    GpsState.visByConst = visC;
                 }
             };
-            locationManager.addNmeaListener(nmeaListener, new Handler(Looper.getMainLooper()));
+            locationManager.registerGnssStatusCallback(gnssCallback, new Handler(Looper.getMainLooper()));
         } catch (SecurityException | IllegalArgumentException e) {
             e.printStackTrace();
         }
     }
 
     @Override
-    public void onLocationChanged(Location location) {
-        // Tidak ada yang perlu dilakukan; update lokasi cukup untuk menjaga GPS tetap hangat.
+    public void onLocationChanged(Location loc) {
+        if (loc == null) return;
+
+        if (LocationManager.GPS_PROVIDER.equals(loc.getProvider())) {
+            handleGps(loc);
+        } else {
+            GpsState.lastNetwork = loc;
+        }
+    }
+
+    private void handleGps(Location loc) {
+        Location prev = GpsState.last;
+        float acc = loc.hasAccuracy() ? loc.getAccuracy() : 0f;
+
+        GpsState.fixCount++;
+        GpsState.sumAcc += acc;
+        if (GpsState.minAcc < 0f || acc < GpsState.minAcc) GpsState.minAcc = acc;
+        if (acc > GpsState.maxAcc) GpsState.maxAcc = acc;
+        if (loc.hasSpeed() && loc.getSpeed() > GpsState.maxSpeedMs) {
+            GpsState.maxSpeedMs = loc.getSpeed();
+        }
+
+        if (prev != null) {
+            float dt = (loc.getElapsedRealtimeNanos() - prev.getElapsedRealtimeNanos()) / 1e9f;
+            if (dt > 5f) {
+                GpsState.gapCount++;
+            } else if (dt > 0f) {
+                float dist = prev.distanceTo(loc);
+                float vmax = Math.max(prev.hasSpeed() ? prev.getSpeed() : 0f,
+                        loc.hasSpeed() ? loc.getSpeed() : 0f);
+                float allowed = vmax * dt + acc + (prev.hasAccuracy() ? prev.getAccuracy() : 0f) + 10f;
+                GpsState.lastJumpM = dist;
+                if (dist > allowed) {
+                    GpsState.jumpCount++;
+                    if (dist > GpsState.maxJumpM) GpsState.maxJumpM = dist;
+                }
+            }
+        }
+
+        GpsState.last = loc;
+        GpsState.lastGpsRealtimeMs = SystemClock.elapsedRealtime();
     }
 
     @Override
     public void onStatusChanged(String provider, int status, Bundle extras) {}
 
     @Override
-    public void onProviderEnabled(String provider) {}
+    public void onProviderEnabled(String provider) {
+        if (LocationManager.GPS_PROVIDER.equals(provider)) {
+            GpsState.gpsEnabled = true;
+            try {
+                locationManager.requestLocationUpdates(
+                        LocationManager.GPS_PROVIDER, 1000, 0, this, Looper.getMainLooper());
+            } catch (SecurityException | IllegalArgumentException e) {
+                e.printStackTrace();
+            }
+        }
+    }
 
     @Override
-    public void onProviderDisabled(String provider) {}
+    public void onProviderDisabled(String provider) {
+        if (LocationManager.GPS_PROVIDER.equals(provider)) {
+            GpsState.gpsEnabled = false;
+        }
+    }
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -116,10 +210,11 @@ public class GpsEngineService extends Service implements LocationListener {
     @Override
     public void onDestroy() {
         super.onDestroy();
+        GpsState.running = false;
         if (locationManager != null) {
             locationManager.removeUpdates(this);
-            if (nmeaListener != null) {
-                locationManager.removeNmeaListener(nmeaListener);
+            if (gnssCallback != null) {
+                locationManager.unregisterGnssStatusCallback(gnssCallback);
             }
         }
         if (wakeLock != null && wakeLock.isHeld()) {
