@@ -1,6 +1,7 @@
 package com.reza.gpsbooster;
 
 import android.Manifest;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -8,6 +9,7 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.location.GnssStatus;
 import android.location.Location;
+import android.location.LocationManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -40,16 +42,19 @@ public class MainActivity extends AppCompatActivity {
     private static final String MAXIM_PACKAGE = "com.taxsee.driver";
     private static final String PREFS = "reza_prefs";
     private static final String KEY_AUTO = "auto_maxim";
+    private static final String KEY_ALERT = "alert";
 
     private final Handler handler = new Handler(Looper.getMainLooper());
 
     private Button btnAction;
-    private CheckBox chkAuto;
+    private CheckBox chkAuto, chkAlert;
 
     private TextView tvQuality, tvAccuracy;
+    private TextView tvScore, tvScoreLabel, tvAuthentic;
     private TextView tvSat, tvConst, tvCn0, tvProvider, tvFixAge;
     private TextView tvSpeed, tvMaxSpeed, tvAlt, tvBearing, tvCoord, tvNet;
     private TextView tvUptime, tvFixCount, tvAccStat, tvJump, tvMaxJump, tvGap;
+    private TextView tvEvents;
 
     private final Runnable tick = new Runnable() {
         @Override
@@ -112,14 +117,23 @@ public class MainActivity extends AppCompatActivity {
         blp.setMargins(0, dp(12), 0, 0);
         root.addView(btnAction, blp);
 
+        SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+
         chkAuto = new CheckBox(this);
         chkAuto.setText("Buka Maxim otomatis saat mulai");
         chkAuto.setTextColor(Color.WHITE);
-        SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
         chkAuto.setChecked(sp.getBoolean(KEY_AUTO, true));
         chkAuto.setOnCheckedChangeListener((b, checked) ->
                 getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_AUTO, checked).apply());
         root.addView(chkAuto);
+
+        chkAlert = new CheckBox(this);
+        chkAlert.setText("Getar saat lompatan / sinyal putus");
+        chkAlert.setTextColor(Color.WHITE);
+        chkAlert.setChecked(sp.getBoolean(KEY_ALERT, true));
+        chkAlert.setOnCheckedChangeListener((b, checked) ->
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_ALERT, checked).apply());
+        root.addView(chkAlert);
 
         // Kartu utama: akurasi
         LinearLayout top = addCard(root, "AKURASI GPS SAAT INI");
@@ -137,6 +151,23 @@ public class MainActivity extends AppCompatActivity {
         tvQuality.setTextColor(Color.GRAY);
         tvQuality.setGravity(Gravity.CENTER);
         top.addView(tvQuality);
+
+        // Skor kesehatan + keaslian
+        LinearLayout health = addCard(root, "SKOR KESEHATAN GPS & KEASLIAN LOKASI");
+        tvScore = new TextView(this);
+        tvScore.setText("-");
+        tvScore.setTextSize(34);
+        tvScore.setTypeface(Typeface.DEFAULT_BOLD);
+        tvScore.setTextColor(Color.WHITE);
+        tvScore.setGravity(Gravity.CENTER);
+        health.addView(tvScore);
+        tvScoreLabel = new TextView(this);
+        tvScoreLabel.setText("Menunggu data...");
+        tvScoreLabel.setTextSize(14);
+        tvScoreLabel.setTextColor(Color.GRAY);
+        tvScoreLabel.setGravity(Gravity.CENTER);
+        health.addView(tvScoreLabel);
+        tvAuthentic = addRow(health, "Keaslian lokasi");
 
         // Satelit
         LinearLayout sat = addCard(root, "SATELIT");
@@ -164,13 +195,30 @@ public class MainActivity extends AppCompatActivity {
         tvMaxJump = addRow(st, "Lompatan terjauh");
         tvGap = addRow(st, "Sinyal terputus (>5 dtk)");
 
+        // Log kejadian
+        LinearLayout ev = addCard(root, "LOG KEJADIAN (10 TERAKHIR)");
+        tvEvents = new TextView(this);
+        tvEvents.setText("Belum ada kejadian.");
+        tvEvents.setTextSize(12);
+        tvEvents.setTextColor(Color.WHITE);
+        ev.addView(tvEvents);
+
         TextView note = new TextView(this);
         note.setText("Akurasi = perkiraan radius kesalahan (±meter) yang dilaporkan Android. "
-                + "Lompatan = perpindahan titik yang tidak masuk akal dibanding kecepatan.");
+                + "Lompatan = perpindahan titik yang tidak masuk akal dibanding kecepatan. "
+                + "Keaslian = ada tidaknya titik dari aplikasi mock location.");
         note.setTextColor(Color.GRAY);
         note.setTextSize(12);
         note.setPadding(dp(4), dp(8), dp(4), dp(4));
         root.addView(note);
+
+        Button agps = makeButton("FORCE UPDATE A-GPS", Color.parseColor("#1565C0"));
+        agps.setOnClickListener(v -> forceAgps());
+        addFull(root, agps);
+
+        Button share = makeButton("BAGIKAN LAPORAN BUKTI", Color.parseColor("#6A1B9A"));
+        share.setOnClickListener(v -> shareReport());
+        addFull(root, share);
 
         Button reset = makeButton("RESET STATISTIK", Color.parseColor("#37474F"));
         reset.setOnClickListener(v -> {
@@ -273,6 +321,36 @@ public class MainActivity extends AppCompatActivity {
         return String.format(Locale.US, fmt, a);
     }
 
+    private int healthScore(float acc) {
+        int accPts;
+        if (acc <= 5f) accPts = 40;
+        else if (acc <= 10f) accPts = 34;
+        else if (acc <= 20f) accPts = 24;
+        else if (acc <= 40f) accPts = 12;
+        else accPts = 0;
+
+        int cnPts;
+        float cn = GpsState.avgCn0;
+        if (cn >= 35f) cnPts = 30;
+        else if (cn >= 28f) cnPts = 20;
+        else if (cn >= 20f) cnPts = 10;
+        else cnPts = 0;
+
+        float pct = GpsState.fixCount > 0 ? 100f * GpsState.jumpCount / GpsState.fixCount : 0f;
+        int jumpPts;
+        if (GpsState.jumpCount == 0) jumpPts = 20;
+        else if (pct < 1f) jumpPts = 15;
+        else if (pct < 5f) jumpPts = 8;
+        else jumpPts = 0;
+
+        int gapPts;
+        if (GpsState.gapCount == 0) gapPts = 10;
+        else if (GpsState.gapCount <= 2) gapPts = 6;
+        else gapPts = 0;
+
+        return accPts + cnPts + jumpPts + gapPts;
+    }
+
     private void refresh() {
         boolean running = GpsState.running;
         btnAction.setText(running ? "STOP BOOSTER" : "MULAI PENGUNCIAN");
@@ -300,6 +378,38 @@ public class MainActivity extends AppCompatActivity {
             else if (acc <= 20f) setQuality("CUKUP", Color.YELLOW);
             else if (acc <= 40f) setQuality("LEMAH", Color.parseColor("#FFA000"));
             else setQuality("BURUK - sering loncat", Color.RED);
+        }
+
+        // Skor kesehatan
+        if (running && fresh && GpsState.fixCount >= 5) {
+            float acc = loc.hasAccuracy() ? loc.getAccuracy() : 99f;
+            int score = healthScore(acc);
+            tvScore.setText(score + " / 100");
+            int c;
+            String label;
+            if (score >= 80) { c = Color.parseColor("#00E676"); label = "Sangat sehat - aman untuk narik"; }
+            else if (score >= 60) { c = Color.YELLOW; label = "Cukup - pantau terus"; }
+            else if (score >= 40) { c = Color.parseColor("#FFA000"); label = "Lemah - cari tempat lebih terbuka"; }
+            else { c = Color.RED; label = "Buruk - GPS rawan loncat"; }
+            tvScore.setTextColor(c);
+            tvScoreLabel.setText(label);
+            tvScoreLabel.setTextColor(c);
+        } else {
+            tvScore.setText("-");
+            tvScore.setTextColor(Color.WHITE);
+            tvScoreLabel.setText(running ? "Mengumpulkan data..." : "Booster mati");
+            tvScoreLabel.setTextColor(Color.GRAY);
+        }
+
+        if (!running || GpsState.fixCount == 0) {
+            tvAuthentic.setText("-");
+            tvAuthentic.setTextColor(Color.WHITE);
+        } else if (GpsState.mockCount == 0) {
+            tvAuthentic.setText("ASLI (0 mock)");
+            tvAuthentic.setTextColor(Color.parseColor("#00E676"));
+        } else {
+            tvAuthentic.setText("PERINGATAN: " + GpsState.mockCount + " titik mock");
+            tvAuthentic.setTextColor(Color.RED);
         }
 
         // Satelit
@@ -342,6 +452,19 @@ public class MainActivity extends AppCompatActivity {
         }
         tvMaxJump.setText(GpsState.maxJumpM > 0 ? f("%.0f m", GpsState.maxJumpM) : "-");
         tvGap.setText(GpsState.gapCount + " kali");
+
+        // Log kejadian
+        List<String> ev = GpsState.events;
+        if (ev.isEmpty()) {
+            tvEvents.setText("Belum ada kejadian.");
+        } else {
+            StringBuilder sb = new StringBuilder();
+            int from = Math.max(0, ev.size() - 10);
+            for (int i = ev.size() - 1; i >= from; i--) {
+                sb.append(ev.get(i)).append("\n");
+            }
+            tvEvents.setText(sb.toString().trim());
+        }
     }
 
     private void setQuality(String text, int color) {
@@ -371,6 +494,71 @@ public class MainActivity extends AppCompatActivity {
     }
 
     // ---------------------------------------------------------------- Aksi
+
+    private void forceAgps() {
+        if (!hasFineLocation()) {
+            Toast.makeText(this, "Izin lokasi presisi dibutuhkan!", Toast.LENGTH_LONG).show();
+            requestBasicPermissions();
+            return;
+        }
+        try {
+            LocationManager lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
+            boolean a = lm.sendExtraCommand(LocationManager.GPS_PROVIDER, "force_xtra_injection", null);
+            boolean b = lm.sendExtraCommand(LocationManager.GPS_PROVIDER, "force_time_injection", null);
+            if (a || b) {
+                GpsState.addEvent("A-GPS: perintah update dikirim");
+                Toast.makeText(this, "Update A-GPS dikirim. Pastikan data internet aktif, tunggu 1-2 menit.",
+                        Toast.LENGTH_LONG).show();
+            } else {
+                Toast.makeText(this, "HP menolak perintah A-GPS. Coba nyalakan data internet dan Lokasi akurasi tinggi.",
+                        Toast.LENGTH_LONG).show();
+            }
+        } catch (Exception e) {
+            Toast.makeText(this, "A-GPS tidak didukung di HP ini.", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void shareReport() {
+        StringBuilder sb = new StringBuilder();
+        long now = SystemClock.elapsedRealtime();
+        long up = GpsState.startTimeMs > 0 ? (now - GpsState.startTimeMs) / 1000 : 0;
+
+        sb.append("LAPORAN KONDISI GPS - REZA ENGINE v10.0\n");
+        sb.append("HP: ").append(Build.MANUFACTURER).append(" ").append(Build.MODEL)
+                .append(" (Android ").append(Build.VERSION.RELEASE).append(")\n");
+        sb.append(f("Durasi pemantauan: %02d:%02d:%02d\n", up / 3600, (up % 3600) / 60, up % 60));
+        sb.append("Jumlah update GPS: ").append(GpsState.fixCount).append("\n");
+        if (GpsState.fixCount > 0) {
+            sb.append(f("Akurasi min/rata2/maks: %.1f / %.1f / %.1f m\n", GpsState.minAcc,
+                    GpsState.sumAcc / GpsState.fixCount, GpsState.maxAcc));
+        }
+        sb.append(f("Sinyal satelit rata-rata: %.1f dB-Hz\n", GpsState.avgCn0));
+        sb.append("Satelit terkunci/terlihat: ").append(GpsState.satUsed).append("/")
+                .append(GpsState.satVisible).append("\n");
+        sb.append("Lompatan titik terdeteksi: ").append(GpsState.jumpCount).append("\n");
+        sb.append(f("Lompatan terjauh: %.0f m\n", GpsState.maxJumpM));
+        sb.append("Sinyal terputus (>5 dtk): ").append(GpsState.gapCount).append("\n");
+        sb.append("Titik mock location: ").append(GpsState.mockCount)
+                .append(GpsState.mockCount == 0 ? " (lokasi asli dari chip GPS)" : " (PERINGATAN)")
+                .append("\n\nLOG KEJADIAN:\n");
+
+        List<String> ev = GpsState.events;
+        if (ev.isEmpty()) {
+            sb.append("(tidak ada kejadian)\n");
+        } else {
+            int from = Math.max(0, ev.size() - 40);
+            for (int i = from; i < ev.size(); i++) {
+                sb.append(ev.get(i)).append("\n");
+            }
+        }
+        sb.append("\nData dibaca langsung dari sistem Android, tanpa modifikasi.");
+
+        Intent send = new Intent(Intent.ACTION_SEND);
+        send.setType("text/plain");
+        send.putExtra(Intent.EXTRA_SUBJECT, "Laporan kondisi GPS driver");
+        send.putExtra(Intent.EXTRA_TEXT, sb.toString());
+        startActivity(Intent.createChooser(send, "Bagikan laporan"));
+    }
 
     private boolean hasFineLocation() {
         return ContextCompat.checkSelfPermission(this,
