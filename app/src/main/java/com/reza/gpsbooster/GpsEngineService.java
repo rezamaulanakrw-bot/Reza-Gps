@@ -19,6 +19,8 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
 
 import androidx.core.app.NotificationCompat;
 
@@ -39,6 +41,7 @@ public class GpsEngineService extends Service implements LocationListener {
             started = true;
             GpsState.reset();
             GpsState.running = true;
+            GpsState.addEvent("Booster dimulai");
             startAsForeground();
             acquireWakeLock();
             initGpsEngine();
@@ -146,6 +149,25 @@ public class GpsEngineService extends Service implements LocationListener {
         }
     }
 
+    private boolean isMock(Location loc) {
+        if (Build.VERSION.SDK_INT >= 31) {
+            return loc.isMock();
+        }
+        return loc.isFromMockProvider();
+    }
+
+    private void alertDriver() {
+        boolean on = getSharedPreferences("reza_prefs", MODE_PRIVATE).getBoolean("alert", true);
+        if (!on) return;
+        try {
+            Vibrator v = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+            if (v != null) {
+                v.vibrate(VibrationEffect.createOneShot(300, VibrationEffect.DEFAULT_AMPLITUDE));
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     private void handleGps(Location loc) {
         Location prev = GpsState.last;
         float acc = loc.hasAccuracy() ? loc.getAccuracy() : 0f;
@@ -158,10 +180,19 @@ public class GpsEngineService extends Service implements LocationListener {
             GpsState.maxSpeedMs = loc.getSpeed();
         }
 
+        if (isMock(loc)) {
+            GpsState.mockCount++;
+            if (GpsState.mockCount == 1) {
+                GpsState.addEvent("PERINGATAN: titik dari mock location terdeteksi");
+            }
+        }
+
         if (prev != null) {
             float dt = (loc.getElapsedRealtimeNanos() - prev.getElapsedRealtimeNanos()) / 1e9f;
             if (dt > 5f) {
                 GpsState.gapCount++;
+                GpsState.addEvent(String.format(Locale_US(), "PUTUS sinyal %.0f detik", dt));
+                alertDriver();
             } else if (dt > 0f) {
                 float dist = prev.distanceTo(loc);
                 float vmax = Math.max(prev.hasSpeed() ? prev.getSpeed() : 0f,
@@ -171,12 +202,20 @@ public class GpsEngineService extends Service implements LocationListener {
                 if (dist > allowed) {
                     GpsState.jumpCount++;
                     if (dist > GpsState.maxJumpM) GpsState.maxJumpM = dist;
+                    GpsState.addEvent(String.format(Locale_US(),
+                            "LOMPAT %.0f m dalam %.1f dtk (akurasi %.0f m, sat %d)",
+                            dist, dt, acc, GpsState.satUsed));
+                    alertDriver();
                 }
             }
         }
 
         GpsState.last = loc;
         GpsState.lastGpsRealtimeMs = SystemClock.elapsedRealtime();
+    }
+
+    private static java.util.Locale Locale_US() {
+        return java.util.Locale.US;
     }
 
     @Override
@@ -186,6 +225,7 @@ public class GpsEngineService extends Service implements LocationListener {
     public void onProviderEnabled(String provider) {
         if (LocationManager.GPS_PROVIDER.equals(provider)) {
             GpsState.gpsEnabled = true;
+            GpsState.addEvent("GPS dinyalakan");
             try {
                 locationManager.requestLocationUpdates(
                         LocationManager.GPS_PROVIDER, 1000, 0, this, Looper.getMainLooper());
@@ -199,6 +239,8 @@ public class GpsEngineService extends Service implements LocationListener {
     public void onProviderDisabled(String provider) {
         if (LocationManager.GPS_PROVIDER.equals(provider)) {
             GpsState.gpsEnabled = false;
+            GpsState.addEvent("GPS dimatikan");
+            alertDriver();
         }
     }
 
@@ -211,6 +253,7 @@ public class GpsEngineService extends Service implements LocationListener {
     public void onDestroy() {
         super.onDestroy();
         GpsState.running = false;
+        GpsState.addEvent("Booster dihentikan");
         if (locationManager != null) {
             locationManager.removeUpdates(this);
             if (gnssCallback != null) {
