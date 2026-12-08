@@ -10,8 +10,8 @@ android {
         applicationId "com.reza.gpsbooster"
         minSdk 26
         targetSdk 34
-        versionCode 1
-        versionName "1.0-reza"
+        versionCode 10
+        versionName "10.0"
     }
 
     buildTypes {
