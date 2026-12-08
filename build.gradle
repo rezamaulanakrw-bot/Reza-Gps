@@ -1,7 +1,31 @@
 plugins {
-    id 'com.android.application' version '8.1.1' apply false
+    id 'com.android.application'
 }
 
-tasks.register('clean', Delete) {
-    delete layout.buildDirectory
+android {
+    namespace 'com.reza.gpsbooster'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.reza.gpsbooster"
+        minSdk 26
+        targetSdk 34
+        versionCode 10
+        versionName "10.0"
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+}
+
+dependencies {
+    implementation 'androidx.appcompat:appcompat:1.6.1'
 }
